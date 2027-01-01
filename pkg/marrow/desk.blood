@@ -1,5 +1,5 @@
 /// What one machine knows of the names, and what it does next. Nothing here sends, waits or looks at a clock: whoever calls says what time it is, and gets a list of
-/// what to do. So many machines can be played through in a test (see `sim.blood`).
+/// what to do. So many machines can be played through in a test (see `sim_tests.blood`).
 ///
 /// Each machine has a list of the names whose actors it runs, and only it writes to that. It passes every change on to all others, who say how far they have got and
 /// which of its names they deny, as somebody else has them. A machine that is silent for `LEASE` has lost its names: they are wanted again, and go to the machine that
