@@ -1,0 +1,8 @@
+/// Names for actors that are found from any machine, and that outlive the machine they are on. See `README.md`.
+Package {
+    name: "marrow"
+    src: "."
+    caps: [.Clock, .Random, .Scheduler]
+    test_caps: [.Env]
+    deps: [Dep { name: "cells", allow_ffi: true }]
+}

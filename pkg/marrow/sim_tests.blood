@@ -1,0 +1,157 @@
+/// Five machines that want the same few names, while machines die, stand still or are cut off, and what they send each other is late or lost.
+namespace marrow
+
+enum Load { Beat { beat: Beat, sent: u64 }, Ack { sent: u64, ack: Ack }, Grow { name: str, wish: Wish, tag: u64 }, Grown { name: str, found: Option<(u64, cells.AnyId)> }, Sown { name: str, claim: u64, id: cells.AnyId } }
+struct Fly { at: u64, from: u64, to: u64, life: u64, load: Load }
+/// `runs`: the actors that are at work there, by their number. `asks`: questions of others that have no answer yet, by tag, and ones of its own.
+struct Site { desk: Desk, up: bool = true, back: u64 = 0, side: u64 = 0, runs: Map<u64, str> = Map.new(), asks: Map<u64, (u64, str)> = Map.new() }
+struct Field { sites: Vec<Site>, air: Vec<Fly> = [], now: u64 = 100_000, dice: u64, ids: u64 = 1, tags: u64 = 1, trouble: bool = true, strict: bool, bad: Vec<str> = [], starts: u64 = 0, given: u64 = 0, doubles: u64 = 0, ended: Map<str, u64> = Map.new() }
+const SITES: u64 = 5
+const STEP: u64 = 50
+
+fn roll(mut w: Field, n: u64) -> u64 { let x = w.dice; x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17); w.dice = x; (x >> 11) % n }
+fn fresh(w: Field, i: u64, life: u64) -> Desk { let d = Desk { me: i + 1, need: if w.strict { SITES / 2 + 1 } else { 1 } }; wake(mut d, life, w.now, w.now); d }
+fn field(seed: u64, strict: bool) -> Field {
+    let w = Field { sites: [], dice: (seed + 1) * 0x9E37_79B9, strict }
+    for i in 0..SITES { let d = fresh(w, i, 1 + i); w.sites.push(Site { desk: d }) }
+    w
+}
+fn fly(mut w: Field, from: u64, to: u64, move load: Load) {
+    if w.trouble && roll(mut w, 15) == 0 { return }
+    let slow = if w.trouble && roll(mut w, 40) == 0 { 3_000u64 } else { 60u64 }
+    let wait = 1 + roll(mut w, slow)
+    w.air.push(Fly { at: w.now + wait, from, to, life: w.sites[from].desk.life, load })
+}
+fn todo(mut w: Field, i: u64, move all: Vec<Act>) {
+    for a in all {
+        match a {
+            .Send { to, beat } => fly(mut w, i, to - 1, .Beat { beat: beat.clone(), sent: w.sites[i].desk.now })
+            .Grow { to, name, wish } => {
+                let tag = w.tags
+                w.tags += 1
+                fly(mut w, i, to - 1, .Grow { name: name.clone(), wish: wish.clone(), tag })
+            }
+            .Sow { name, claim, .. } => {
+                let id = cells.any_at((1u64 << 62) + w.ids)
+                w.ids += 1
+                w.starts += 1
+                // Never lost, as it stays on this machine.
+                let wait = roll(mut w, 300)
+                w.sites[i].runs.insert(cells.any_key(id), name.clone())
+                w.air.push(Fly { at: w.now + wait, from: i, to: i, life: w.sites[i].desk.life, load: .Sown { name: name.clone(), claim, id } })
+            }
+            .Stop { id, .. } => { let _ = w.sites[i].runs.remove(cells.any_key(id)) }
+            .Forget { .. } => ()
+            .Tell { tag, kind, id } => if w.sites[i].asks.remove(tag) is .Some((to, name)) {
+                if to < SITES { fly(mut w, i, to, .Grown { name, found: if id is .Some(x) { Option<(u64, cells.AnyId)>.Some((kind, x)) } else { .None } }) }
+                else if id is .Some(_) { w.given += 1 }
+            }
+        }
+    }
+}
+/// Of each name there is one at most, and never more than one where that is asked for.
+fn look(mut w: Field) {
+    let seen: Map<str, u64> = Map.new()
+    for i in 0..SITES { for name in w.sites[i].runs.values() {
+        if seen.lookup(name) is .Some(j) { w.doubles += 1; if w.strict { w.bad.push("$name on $j and $i at ${w.now}") } }
+        seen.insert(name.clone(), i)
+    } }
+}
+fn step(mut w: Field) {
+    w.now += STEP
+    let (due, later): (Vec<Fly>, Vec<Fly>) = ([], [])
+    let air = std.mem.take(mut w.air)
+    for f in move air { if f.at <= w.now { due.push(move f) } else { later.push(move f) } }
+    w.air = move later
+    for f in due {
+        let (from, to) = (f.from, f.to)
+        if !w.sites[to].up || w.sites[from].side != w.sites[to].side { if !(f.load is .Sown { .. }) || w.sites[to].desk.life != f.life { continue } }
+        let out: Vec<Act> = []
+        match f.load {
+            .Beat { beat, sent } => { let ack = w.sites[to].desk.hear(beat); fly(mut w, to, from, .Ack { sent, ack }) }
+            .Ack { sent, ack } => w.sites[to].desk.acked(from + 1, sent, .Some(ack.clone()), mut out)
+            .Grow { name, wish, tag } => { w.sites[to].asks.insert(tag, (from, name.clone())); w.sites[to].desk.grow(name, tag, wish, mut out) }
+            .Grown { name, found } => if found is .Some(x) { w.sites[to].desk.grown(name, x.0, .Some(x.1), mut out) } else { w.sites[to].desk.grown(name, 0, .None, mut out) }
+            .Sown { name, claim, id } => if w.sites[to].desk.life == f.life { w.sites[to].desk.sown(name, claim, .Some(id), mut out) }
+        }
+        todo(mut w, to, move out)
+    }
+    if w.trouble && roll(mut w, 300) == 0 {
+        let i = roll(mut w, SITES)
+        match roll(mut w, 4) {
+            // It dies, and all that was there.
+            0 => if w.sites[i].up { w.sites[i].up = false; w.sites[i].runs = Map.new(); w.sites[i].asks = Map.new(); w.sites[i].back = w.now + 500 + roll(mut w, 15_000) }
+            1 | 2 => w.sites[i].side = roll(mut w, 2)
+            _ => for k in 0..SITES { w.sites[k].side = 0 }
+        }
+    }
+    for i in 0..SITES {
+        if !w.sites[i].up {
+            if w.now < w.sites[i].back { continue }
+            w.ids += 1
+            let life = 1_000 + w.ids
+            w.sites[i].desk = fresh(w, i, life)
+            w.sites[i].up = true
+        }
+        if w.now % 100 != 0 { continue }
+        let out: Vec<Act> = []
+        // A question or a beat that is lost is given up after a while.
+        if w.now % 2_000 == 0 {
+            for (m, p) in w.sites[i].desk.links.entries() { if p.busy && w.now - p.sent >= 1_500 { w.sites[i].desk.acked(m, 0, .None, mut out) } }
+            for (name, x) in w.sites[i].desk.wishes.entries() { if x.asking { w.sites[i].desk.grown(name, 0, .None, mut out) } }
+        }
+        w.sites[i].desk.tick(w.now, w.now, [m for m in 1u64..SITES + 1], mut out)
+        todo(mut w, i, move out)
+        if w.trouble && roll(mut w, 15) == 0 {
+            let name = "n${roll(mut w, 6)}"
+            let tag = w.tags
+            w.tags += 1
+            w.sites[i].asks.insert(tag, (SITES, name.clone()))
+            let more: Vec<Act> = []
+            let until = w.now + 10_000
+            w.sites[i].desk.begin(name, tag, until, 1, [1u8], mut more)
+            todo(mut w, i, move more)
+        }
+        // One has done what it was there for.
+        if w.trouble && roll(mut w, 200) == 0 {
+            for (k, name) in w.sites[i].runs.entries() {
+                if !(w.sites[i].desk.lookup(name) is .Some(e) && e.id == .Some(cells.any_at(k))) { continue }
+                let _ = w.sites[i].runs.remove(k)
+                let more: Vec<Act> = []
+                w.sites[i].desk.ended(name, cells.any_at(k), mut more)
+                todo(mut w, i, move more)
+                break
+            }
+        }
+    }
+    look(mut w)
+}
+fn play(seed: u64, strict: bool) -> Field {
+    let w = field(seed, strict)
+    for _ in 0u64..6_000u64 { step(mut w); if !w.bad.is_empty() { return w } }
+    w.trouble = false
+    for i in 0..SITES { w.sites[i].side = 0; if !w.sites[i].up { w.sites[i].back = w.now } }
+    for _ in 0u64..600u64 { step(mut w) }
+    w
+}
+fn rested(w: Field) {
+    assert w.bad.is_empty()
+    // All agree, each name has one actor, and every actor has a name.
+    let all: Map<str, u64> = Map.new()
+    for s in w.sites { for (k, name) in s.runs.entries() { assert !all.contains(name); all.insert(name.clone(), k) } }
+    for s in w.sites {
+        assert s.desk.wishes.is_empty() && s.asks.is_empty()
+        for i in 0u64..6u64 { let name = "n$i"; let e = s.desk.lookup(name); assert (if e is .Some(x) { cells.any_key(x.id ?? cells.any_at(0)) } else { 0 }) == (all.lookup(name) ?? 0) }
+    }
+}
+
+test "names come to rest with one actor each, whatever happened" {
+    let (starts, given, doubles): (u64, u64, u64) = (0, 0, 0)
+    for seed in 0u64..60u64 { let w = play(seed, false); rested(w); starts += w.starts; given += w.given; doubles += w.doubles }
+    assert starts > 600 && given > 5_000 && doubles > 0
+}
+test "where only one may run there are never two" {
+    let (starts, given): (u64, u64) = (0, 0)
+    for seed in 0u64..120u64 { let w = play(seed, true); rested(w); starts += w.starts; given += w.given }
+    assert starts > 600 && given > 5_000
+}

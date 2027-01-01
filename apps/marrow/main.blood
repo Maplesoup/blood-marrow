@@ -1,0 +1,73 @@
+/// Rooms with names, on several machines. Each room writes down ten times a second that it is there, so that one can see afterwards where it was and when.
+namespace marrowapp
+
+@derive(bind.Pack) pub struct Room { name: str, said: u64 }
+
+@derive(cells.Actor)
+pub service Rooms {
+    fn start(_me: cells.Id<Room>, move name: str, mut ctx: cells.Context<Room>) -> Room { if !name.starts_with("bench/") { ctx.send(ctx.me, Rooms.msg_tick()) }; Room { name, said: 0 } }
+    fn tick(s: Room, mut ctx: cells.Context<Room>) { ctx.run(Diary.job_note(s.name.clone(), ctx.me.machine()), std.time.seconds(5), Rooms.then_noted()); ctx.after(std.time.millis(100), Rooms.msg_tick()) }
+    fn noted(_s: Room, reply: cells.Reply<bool>) { let _ = reply }
+    fn say(mut s: Room) -> u64 { s.said += 1; s.said }
+    fn leave(_s: Room, mut ctx: cells.Context<Room>) -> bool { ctx.stop(ctx.me); true }
+}
+@derive(cells.Jobs) pub shareable service Diary { fn note(name: str, machine: u64) -> bool }
+layer Diary.File(f: std.sync.Mutex<std.os.Fd>): Diary needs { std.sys.Fs, std.sys.Clock } {
+    fn note(name: str, machine: u64) -> bool { let line = "${std.sys.Clock.now() / 1_000_000} $machine $name\n"; f.with { mut fd => (try std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())) is .Ok(_) } }
+}
+
+@derive(cells.Kinds) pub enum All { Rooms(Rooms.Msg), Names(marrow.Names.Msg) }
+
+pub fn run(seat: graft.Seat) needs { cells.Host } {
+    cells.system<All>(seat, 100_000u64, cells.Limits {}) { p =>
+        let most = std.num.parse_u64((std.sys.Fs.read_text("most_of") ?? "0").trim()) ?? 0
+        scope {
+            let d = fork { poke.serve(DOOR, { => cells.pool_over(p) }, { words => let t = told(p, words); poke.Said { ok: t.starts_with("0 "), text: t[2u64..t.len()].clone() } }) }
+            let j = fork { diary(p) }
+            marrow.beside(p, marrow.Spec { most_of: most })
+            std.tasks.Task.join_ok(move d)
+            std.tasks.Task.join_ok(move j)
+        }
+    }
+}
+fn diary(p: cells.Pool<All>) needs { cells.Room, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let fd = std.sys.Fs.open("diary.${std.sys.Clock.now()}", .ReadWriteCreate) catch { _ => return }
+    let f = std.sync.Mutex.new(move fd)
+    diary_in(p, f)
+    std.sys.Fs.close_quiet(std.sync.Mutex.into_inner(move f))
+}
+fn diary_in(p: cells.Pool<All>, f: std.sync.Mutex<std.os.Fd>) needs { cells.Room, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } { provide { Diary.File(f) } { cells.job_run(p, 1, { job => Diary.perform(job) }) } }
+
+const DOOR: str = ".marrow"
+/// Begins with 0 if it went well.
+fn told(p: cells.Pool<All>, w: Vec<str>) -> str needs { cells.Room, cells.Past, std.tasks.Tasks, std.sys.Clock } {
+    let name = if w.len() > 1 { w[1].clone() } else { "" }
+    match w[0] {
+        // Gets the room, and how often anybody has said something in it.
+        "say" => {
+            let .Got(room) = marrow.start_from(p, name, Rooms.msg_start(name.clone())) else { return "1 nobody can tell\n" }
+            if cells.pool_ask(p, room, Rooms.msg_say(), std.time.seconds(5)) is .Got(n) { "0 ${room.machine()} $n\n" } else { "1 no answer\n" }
+        }
+        "leave" => { let .Got(room) = marrow.start_from(p, name, Rooms.msg_start(name.clone())) else { return "1 nobody can tell\n" }; let _ = cells.pool_ask(p, room, Rooms.msg_leave(), std.time.seconds(5)); "0 " }
+        "list" => if cells.pool_ask(p, marrow.names(cells.machine(p)), marrow.Names.msg_list(), std.time.seconds(5)) is .Got(all) { let t = "0 "; for n in all { t.push("${n.name} ${n.machine}\n") }; t } else { "1 no answer\n" }
+        // Gets a name again and again, and as many others as that.
+        "bench" => {
+            let t = std.sys.Clock.now()
+            for i in 0u64..1_000u64 { let _ = marrow.start_from(p, "bench/$i", Rooms.msg_start("bench/$i")) }
+            let new = std.sys.Clock.now() - t
+            let t = std.sys.Clock.now()
+            for _ in 0u64..1_000u64 { let _ = marrow.start_from(p, "bench/1", Rooms.msg_start("bench/1")) }
+            "0 a new name ${new / 1_000_000} us, one that is there ${(std.sys.Clock.now() - t) / 1_000_000} us\n"
+        }
+        _ => "1 $USAGE"
+    }
+}
+const USAGE: str = "in the folder of a machine that runs:\nmarrow say NAME      gets the room NAME, wherever it is, and says something there: its machine, and how often anybody did\nmarrow leave NAME    ends it\nmarrow list          all names, and on which machine each is\nmarrow bench\n"
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = [b.to_str() ?? "" for b in std.os.args_bytes()]
+    if args.is_empty() { let _ = try std.sys.Stdio.write_err_bytes(USAGE); return 1 }
+    let r = poke.ask(DOOR, args, 60)
+    let _ = if r.ok { let _ = try std.sys.Stdio.write_out(r.text) } else { let _ = try std.sys.Stdio.write_err_bytes(r.text) }
+    if r.ok { 0 } else { 1 }
+}

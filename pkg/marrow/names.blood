@@ -1,0 +1,144 @@
+/// Actors with names. Whoever wants the one with a name gets it, from any machine, and if there is none it is started:
+///
+///     marrow.start(mut ctx, "room/42", Rooms.msg_start("42"), Hall.then_opened())
+///     fn opened(mut s: Lobby, reply: cells.Reply<cells.Id<Room>>, mut ctx: cells.Context<Lobby>) { if reply is .Got(room) { ctx.send(room, Rooms.msg_enter(..)) } }
+///
+/// It is there until it is stopped, as with `ctx.stop(ctx.me)`. If its machine dies it is started on another one, with the same start and nothing else, and has another id.
+namespace marrow
+
+/// The one of this machine, or of another.
+pub fn names(machine: u64) -> cells.Id<Ledger> { Names.at(machine, 1) }
+
+/// Gets the actor that is called `name`, wherever it is. If there is none, one is started with `m`, on one of the machines. `TooLate` and `Down`: nobody can tell now, and
+/// it can be asked again without harm. `Down` also if what has this name is of another kind.
+pub fn start<S, T, A: ?Discard>(mut ctx: cells.Context<S>, name: str, move m: cells.Start<T>, move then: cells.Then<S, cells.Reply<cells.Id<T>>, A>) -> A {
+    let s = ctx.any_start(move m)
+    ctx.ask(names(ctx.me.machine()), cells.asked_id<Ledger, T>(Names.msg_begin(name.clone(), s)), std.time.seconds(WAIT + 2), move then)
+}
+/// The same for what is not an actor.
+pub fn start_from<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack, T>(p: cells.Pool<M>, name: str, move m: cells.Start<T>) -> cells.Reply<cells.Id<T>> needs { cells.Room, cells.Past } {
+    let s = cells.pool_any_start(p, move m)
+    cells.pool_ask(p, names(cells.machine(p)), cells.asked_id<Ledger, T>(Names.msg_begin(name.clone(), s)), std.time.seconds(WAIT + 2))
+}
+/// Seconds that a name may take. It takes that long only while machines come and go.
+const WAIT: i64 = 20
+
+/// Who waits for an answer.
+@derive(bind.Pack) pub enum Debt { Id { owed: cells.Owed<cells.AnyId>, kind: u64 }, Maybe { owed: cells.Owed<Option<(u64, cells.AnyId)>> } }
+@derive(bind.Pack) pub struct Ledger { desk: Desk, debts: Map<u64, Debt> = Map.new(), tag: u64 = 0, release: u64 = 0, asking: bool = false }
+/// A name, and on which machine its actor is.
+@derive(bind.Pack) pub struct Named { name: str, machine: u64 }
+
+@derive(cells.Actor)
+pub service Names {
+    fn start(me: cells.Id<Ledger>, need: u64) -> Ledger { Ledger { desk: Desk { me: me.machine(), need } } }
+
+    /// See [[start]].
+    fn begin(mut s: Ledger, move name: str, move m: cells.AnyStart, mut ctx: cells.Context<Ledger>) -> cells.Later<cells.AnyId> {
+        let owed: cells.Owed<cells.AnyId> = ctx.owe()
+        s.tag += 1
+        s.debts.insert(s.tag, .Id { owed, kind: m.kind })
+        let out: Vec<Act> = []
+        if s.desk.lookup(name) is .Some(e) { out.push(.Tell { tag: s.tag, kind: e.kind, id: e.id }); act(mut s, move out, mut ctx) }
+        else { ctx.run(Hands.job_seed(m), std.time.seconds(10), Names.then_seeded(name, s.tag, m.kind)) }
+        cells.owing(owed)
+    }
+    fn seeded(mut s: Ledger, reply: cells.Reply<Option<Vec<u8>>>, name: str, tag: u64, kind: u64, mut ctx: cells.Context<Ledger>) {
+        let out: Vec<Act> = []
+        if reply is .Got(.Some(seed)) { let until = s.desk.now + 1_000 * WAIT.to_u64(); s.desk.begin(name, tag, until, kind, seed, mut out) } else { out.push(.Tell { tag, kind, id: .None }) }
+        act(mut s, move out, mut ctx)
+    }
+    /// All that are known here, in order.
+    fn list(s: Ledger) -> Vec<Named> {
+        let all: Map<str, u64> = Map.new()
+        for (name, m) in s.desk.mine.entries() { if m.entry.id is .Some(_) { all.insert(name.clone(), s.desk.me) } }
+        for machine in s.desk.peers.keys() { if s.desk.peers.get_view(machine) is .Some(p) { for (name, e) in p.names.entries() { if e.id is .Some(_) && !all.contains(name) { all.insert(name.clone(), machine) } } } }
+        let out = [Named { name: name.clone(), machine } for (name, machine) in all.entries()]
+        out.sort_by { a, b => std.Ord.cmp(a.name, b.name) }
+        out
+    }
+
+    // ---- Among themselves ----
+
+    fn tick(mut s: Ledger, now: u64, wall: u64, release: u64, life: u64, mut ctx: cells.Context<Ledger>) {
+        if s.desk.life == 0 {
+            s.release = release
+            if !s.asking { s.asking = true; ctx.run(Hands.job_held(life), std.time.seconds(10), Names.then_held(now, wall)) }
+            return
+        }
+        if release > s.release {
+            s.release = release
+            ctx.run(Hands.job_taken(s.desk.life, [(name.clone(), m.entry.clone()) for (name, m) in s.desk.mine.entries()]), std.time.seconds(60), Names.then_reworded())
+        }
+        let out: Vec<Act> = []
+        s.desk.tick(now, wall, ctx.machines(), mut out)
+        act(mut s, move out, mut ctx)
+    }
+    fn held(mut s: Ledger, reply: cells.Reply<Held>, now: u64, wall: u64, mut ctx: cells.Context<Ledger>) {
+        s.asking = false
+        let .Got(h) = reply else { return }
+        wake(mut s.desk, h.life, now, wall)
+        for (name, e) in h.names { s.desk.found(name, e); if e.id is .Some(id) { ctx.watch(one(id), Names.msg_ended(name.clone(), id)) } }
+    }
+    fn reworded(mut s: Ledger, reply: cells.Reply<Vec<(str, Vec<u8>)>>) { if reply is .Got(all) { for (name, seed) in all { s.desk.reworded(name, seed) } } }
+    /// Another machine says what has changed there.
+    fn heard(mut s: Ledger, beat: Beat, mut ctx: cells.Context<Ledger>) -> Ack {
+        if s.desk.life == 0 { return Ack { life: 0, version: 0, denied: [] } }
+        if !(s.desk.peers.get_view(beat.machine) is .Some(p) && p.life == beat.life) { ctx.watch(names(beat.machine), Names.msg_lost(beat.machine, beat.life)) }
+        s.desk.hear(beat)
+    }
+    fn lost(mut s: Ledger, machine: u64, life: u64) { if s.desk.peers.get_view(machine) is .Some(p) { if p.life == life { s.desk.lost(machine) } } }
+    fn acked(mut s: Ledger, reply: cells.Reply<Ack>, machine: u64, sent: u64, mut ctx: cells.Context<Ledger>) {
+        let out: Vec<Act> = []
+        s.desk.acked(machine, sent, if reply is .Got(a) { if a.life != 0 { Option<Ack>.Some(a.clone()) } else { .None } } else { .None }, mut out)
+        act(mut s, move out, mut ctx)
+    }
+    /// Another machine, or this one, wants this one to take a name.
+    fn grow(mut s: Ledger, name: str, wish: Wish, mut ctx: cells.Context<Ledger>) -> cells.Later<Option<(u64, cells.AnyId)>> {
+        let owed: cells.Owed<Option<(u64, cells.AnyId)>> = ctx.owe()
+        s.tag += 1
+        s.debts.insert(s.tag, .Maybe { owed })
+        let out: Vec<Act> = []
+        s.desk.grow(name, s.tag, wish, mut out)
+        act(mut s, move out, mut ctx)
+        cells.owing(owed)
+    }
+    fn grown(mut s: Ledger, reply: cells.Reply<Option<(u64, cells.AnyId)>>, name: str, mut ctx: cells.Context<Ledger>) {
+        let out: Vec<Act> = []
+        if reply is .Got(.Some(x)) { s.desk.grown(name, x.0, .Some(x.1), mut out) } else { s.desk.grown(name, 0, .None, mut out) }
+        act(mut s, move out, mut ctx)
+    }
+    fn sown(mut s: Ledger, reply: cells.Reply<Option<cells.AnyId>>, name: str, claim: u64, mut ctx: cells.Context<Ledger>) {
+        let out: Vec<Act> = []
+        let id: Option<cells.AnyId> = if reply is .Got(.Some(x)) { .Some(x) } else { .None }
+        s.desk.sown(name, claim, id, mut out)
+        if id is .Some(x) { ctx.watch(one(x), Names.msg_ended(name.clone(), x)) }
+        act(mut s, move out, mut ctx)
+    }
+    fn ended(mut s: Ledger, name: str, id: cells.AnyId, mut ctx: cells.Context<Ledger>) {
+        let out: Vec<Act> = []
+        s.desk.ended(name, id, mut out)
+        act(mut s, move out, mut ctx)
+    }
+    fn forgot(_s: Ledger, reply: cells.Reply<bool>) { let _ = reply }
+}
+
+/// Of whichever kind it is: it is only stopped and watched.
+fn one(x: cells.AnyId) -> cells.Id<Ledger> { cells.id_at<Ledger>(cells.any_key(x)) }
+
+fn act(mut s: Ledger, move todo: Vec<Act>, mut ctx: cells.Context<Ledger>) {
+    for a in todo {
+        match a {
+            .Send { to, beat } => ctx.ask(names(to), Names.msg_heard(beat.clone()), std.time.millis(1_500), Names.then_acked(to, s.desk.now))
+            .Grow { to, name, wish } => { let w = wish.clone(); w.tags = []; ctx.ask(names(to), Names.msg_grow(name.clone(), w), std.time.seconds(8), Names.then_grown(name.clone())) }
+            .Sow { name, claim, seed } => { let kind = if s.desk.mine.lookup(name) is .Some(m) { m.entry.kind } else { 0 }; ctx.run(Hands.job_sow(name.clone(), claim, kind, s.desk.wall, seed.clone()), std.time.seconds(10), Names.then_sown(name.clone(), claim)) }
+            .Stop { name, id } => { ctx.stop(one(id)); ctx.run(Hands.job_forget(name.clone()), std.time.seconds(10), Names.then_forgot()) }
+            .Forget { name } => ctx.run(Hands.job_forget(name.clone()), std.time.seconds(10), Names.then_forgot())
+            .Tell { tag, kind, id } => match s.debts.remove(tag) {
+                .Some(.Id { owed, kind: wanted }) => if id is .Some(x) { if kind == wanted { ctx.pay(owed, x) } else { ctx.refuse(owed) } } else { ctx.refuse(owed) }
+                .Some(.Maybe { owed }) => ctx.pay(owed, if id is .Some(x) { Option<(u64, cells.AnyId)>.Some((kind, x)) } else { .None })
+                .None => ()
+            }
+        }
+    }
+}
