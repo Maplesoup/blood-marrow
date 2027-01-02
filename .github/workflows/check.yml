@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: Maplesoup/blood/.github/actions/install-clang-23@732bde2e88943764380be5d2f5983de0b731a801
+      - uses: Maplesoup/blood/.github/actions/install-clang-23@160f5499006e80fcf78d0bb139d023f7f8507d0b
         with:
           packages: clang-23 lld-23 llvm-23
       - name: Get ready
