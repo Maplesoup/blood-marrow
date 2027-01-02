@@ -7,5 +7,6 @@
 /pkg/graft/
 /pkg/graft_signed/
 /pkg/verify/
+/bin/
 /releases/
 /.graft/

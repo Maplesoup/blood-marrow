@@ -1,0 +1,40 @@
+name: check
+# Tries this library as it is in this repository. Made by tools/split_libraries.py in Maplesoup/blood.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', LICENSE]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        run:
+          - blood test pkg/marrow
+          - sh apps/marrow/check.sh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: Maplesoup/blood/.github/actions/install-clang-23@732bde2e88943764380be5d2f5983de0b731a801
+        with:
+          packages: clang-23 lld-23 llvm-23
+      - name: Get ready
+        run: |
+          set -eu
+          sh setup.sh
+          echo "$PWD/bin" >> "$GITHUB_PATH"; echo /usr/lib/llvm-23/bin >> "$GITHUB_PATH"
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Run
+        env:
+          BLOOD_JOBS: 4
+        run: ${{ matrix.run }}

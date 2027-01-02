@@ -17,12 +17,13 @@ It needs a Blood with a few additions: see [getting started](#getting-started). 
 
 ## Getting started
 
-It needs a Blood with a few additions, which is in [Maplesoup/blood](https://github.com/Maplesoup/blood/tree/actors-proto), on the branch `actors-proto`. To build that takes about ten minutes, and 16 GB of memory with some swap, on Linux with
-Clang 23: the steps are in [the workflow that does it](https://github.com/Maplesoup/blood/blob/actors-proto/.github/workflows/proto-compiler.yml). Put the `blood` that comes out of it in your path.
+For Linux on x86-64 with glibc 2.38 or later, such as Ubuntu 24.04, and [Clang, LLVM and LLD 23](https://apt.llvm.org). It needs a Blood with a few additions, from [Maplesoup/blood](https://github.com/Maplesoup/blood/tree/actors-proto),
+which `setup.sh` fetches.
 
 ```sh
 git clone https://github.com/Maplesoup/blood-marrow && cd blood-marrow
-sh setup.sh                    # fetches what it is built with into this folder
+sh setup.sh                    # fetches the compiler and what else it is built with into this folder
+export PATH="$PWD/bin:$PATH"
 blood test pkg/marrow
 ```
 
