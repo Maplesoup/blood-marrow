@@ -155,3 +155,34 @@ test "where only one may run there are never two" {
     for seed in 0u64..120u64 { let w = play(seed, true); rested(w); starts += w.starts; given += w.given }
     assert starts > 600 && given > 5_000
 }
+
+/// `b` gets to hear what `a` has to say, and `a` what it answers.
+fn calm(mut a: Desk, mut b: Desk, move todo: Vec<Act>) {
+    for act in todo { if act is .Send { beat, .. } { let (ack, more) = (b.hear(beat), Vec.new<Act>()); let now = a.now; a.acked(b.me, now, .Some(ack), mut more); calm(mut a, mut b, move more) } }
+}
+/// One machine starts `n` names, one after the other, while another one listens. Every third one ends.
+fn many(n: u64) -> (Desk, Desk) {
+    let (a, b) = (Desk { me: 1, need: 1 }, Desk { me: 2, need: 1 })
+    wake(mut a, 7, 1_000, 1_000)
+    wake(mut b, 8, 1_000, 1_000)
+    a.ready = true
+    for i in 0u64..n {
+        let (name, id) = ("k$i", cells.any_at(100 + i))
+        let out: Vec<Act> = []
+        // The other one only comes when there is much to tell already.
+        if i >= n / 2 && i % 10 == 0 { let now = 1_000 + i * 10; a.tick(now, now, [1, 2], mut out); b.tick(now, now, [2], mut out) }
+        a.grow(name, i, Wish { seed: [1u8], kind: 1 }, mut out)
+        let claim = if a.mine.get_view(name) is .Some(m) { m.claim } else { 0 }
+        a.sown(name, claim, .Some(id), mut out)
+        if i % 3 == 0 { a.ended(name, id, mut out) }
+        calm(mut a, mut b, move out)
+    }
+    (a, b)
+}
+test "what there is and what has ended arrives in pieces, and no change is kept for long" {
+    let (a, b) = many(3_001)
+    let p = b.peers.lookup(1) ?? Peer {}
+    assert p.version == a.at && p.names.len() == 2_000 && a.running().len() == 2_000
+    for name in a.running().keys() { assert p.names.contains(name) }
+    assert a.log.len() <= 2 * (a.mine.len() + a.gone.len()) + SOME
+}

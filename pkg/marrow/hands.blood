@@ -2,7 +2,7 @@
 namespace marrow
 
 /// What was there before: nothing in a program that has just begun.
-@derive(bind.Pack) pub struct Held { life: u64, names: Vec<(str, Entry)> }
+@derive(bind.Pack) pub struct Held { life: u64, names: Map<str, Entry> = Map.new() }
 
 /// The jobs of [[Names]].
 @derive(cells.Jobs)
@@ -15,14 +15,14 @@ pub shareable service Hands {
     /// Who this machine is from now on, if nobody has said so before, and what it has.
     fn held(life: u64) -> Held
     /// What was started before this release took over, in the words of this one.
-    fn taken(life: u64, names: Vec<(str, Entry)>) -> Vec<(str, Vec<u8>)>
+    fn taken(life: u64, names: Map<str, Entry>) -> Vec<(str, Vec<u8>)>
 }
 
 enum Want { Seed { s: cells.AnyStart }, SeedOf { id: cells.AnyId }, Sow { seed: Vec<u8> } }
 enum Done { Seed { seed: Option<Vec<u8>> }, Sown { id: Option<cells.AnyId> } }
 /// A layer does not know which program it is in: whoever does is at the other end of this.
 struct Line { wants: std.sync.Channel<Want>, dones: std.sync.Channel<Done>, all: std.sync.Mutex<Held>, claims: std.sync.Mutex<Map<str, u64>> }
-fn line_new() -> Line { Line { wants: std.sync.Channel.new(0), dones: std.sync.Channel.new(0), all: std.sync.Mutex.new(Held { life: 0, names: [] }), claims: std.sync.Mutex.new(Map.new()) } }
+fn line_new() -> Line { Line { wants: std.sync.Channel.new(0), dones: std.sync.Channel.new(0), all: std.sync.Mutex.new(Held { life: 0 }), claims: std.sync.Mutex.new(Map.new()) } }
 fn line_drop(move l: Line) { let Line { wants, dones, all, claims } = move l; std.sync.Channel.release(move wants); std.sync.Channel.release(move dones); let _ = std.sync.Mutex.into_inner(move all); let _ = std.sync.Mutex.into_inner(move claims) }
 fn Line.had(l: Line, move w: Want) -> Option<Done> {
     if l.wants.try_send(move w) is .Err(_) { return .None }
@@ -33,23 +33,23 @@ layer Hands.On(l: Line): Hands {
     fn seed(s: cells.AnyStart) -> Option<Vec<u8>> { if move l.had(.Seed { s: s.clone() }) is .Some(.Seed { seed }) { seed } else { .None } }
     fn sow(name: str, claim: u64, kind: u64, wall: u64, seed: Vec<u8>) -> Option<cells.AnyId> {
         let again = l.claims.with { mut c => c.lookup(name) is .Some(x) && x == claim }
-        if again { return l.all.with { mut h => for (n, e) in h.names { if n == name { return e.id } }; Option<cells.AnyId>.None } }
+        if again { return l.all.with { mut h => if h.names.get_view(name) is .Some(e) { e.id } else { .None } } }
         let id: Option<cells.AnyId> = if move l.had(.Sow { seed: seed.clone() }) is .Some(.Sown { id }) { id } else { .None }
         if id is .Some(_) {
             l.claims.with { mut c => c.insert(name.clone(), claim) }
-            l.all.with { mut h => h.names.retain { x => x.0 != name }; h.names.push((name.clone(), Entry { seed: seed.clone(), kind, began: wall, id, at: 0 })) }
+            l.all.with { mut h => h.names.insert(name.clone(), Entry { seed: seed.clone(), kind, began: wall, id, at: 0 }) }
         }
         id
     }
-    fn forget(name: str) -> bool { l.claims.with { mut c => let _ = c.remove(name) }; l.all.with { mut h => h.names.retain { x => x.0 != name } }; true }
+    fn forget(name: str) -> bool { l.claims.with { mut c => let _ = c.remove(name) }; l.all.with { mut h => let _ = h.names.remove(name) }; true }
     fn held(life: u64) -> Held { l.all.with { mut h => if h.life == 0 { h.life = life }; h.clone() } }
-    fn taken(life: u64, names: Vec<(str, Entry)>) -> Vec<(str, Vec<u8>)> {
+    fn taken(life: u64, names: Map<str, Entry>) -> Vec<(str, Vec<u8>)> {
         let out: Vec<(str, Vec<u8>)> = []
-        let all: Vec<(str, Entry)> = []
-        for (name, e) in names {
+        let all: Map<str, Entry> = Map.new()
+        for (name, e) in names.entries() {
             let e = e.clone()
             if e.id is .Some(id) { if move l.had(.SeedOf { id }) is .Some(.Seed { seed: .Some(s) }) { e.seed = s.clone(); out.push((name.clone(), s.clone())) } }
-            all.push((name.clone(), e))
+            all.insert(name.clone(), e)
         }
         l.all.with { mut h => h.life = life; h.names = all.clone() }
         out
@@ -64,19 +64,19 @@ pub struct Spec { most_of: u64 = 0 }
 ///
 ///     @derive(cells.Kinds) pub enum All { Rooms(Rooms.Msg), Names(marrow.Names.Msg) }
 ///     cells.system<All>(seat, 100_000u64, cells.Limits {}) { p => marrow.beside(p, marrow.Spec {}) }
-pub fn beside<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, s: Spec) needs { cells.Room, cells.Past, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
+pub fn beside<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, s: Spec) needs { cells.Room, cells.Past, std.tasks.Tasks, std.sys.Clock } {
     let l = line_new()
     beside_with(p, s, l)
     line_drop(move l)
 }
-fn beside_with<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, s: Spec, l: Line) needs { cells.Room, cells.Past, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
+fn beside_with<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, s: Spec, l: Line) needs { cells.Room, cells.Past, std.tasks.Tasks, std.sys.Clock } {
     provide { Hands.On(l) } {
         scope {
             let j = fork { cells.job_run_for(p, 1, Hands.job_forget(""), { job => Hands.perform(job) }) }
             let w = fork { serve(p, l) }
             let me = cells.pool_start_as(p, 1, Names.msg_start(if s.most_of > 1 { s.most_of / 2 + 1 } else { 1 }))
-            let life: u64 = 1
-            for b in std.sys.Random.bytes(7) ?? [1u8, 2u8] { life = (life << 8) | b.to_u64() }
+            // No two programs of one machine begin at the same moment.
+            let life = std.sys.Clock.wall().ns.to_u64()
             while !cells.pool_over(p) {
                 cells.pool_send(p, me, Names.msg_tick(std.sys.Clock.now() / 1_000_000, std.sys.Clock.wall().ns.to_u64() / 1_000_000, cells.Past.release(), life))
                 std.sys.Clock.sleep(std.time.millis(100))
@@ -88,7 +88,7 @@ fn beside_with<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bin
         }
     }
 }
-fn serve<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, l: Line) needs { cells.Room, cells.Past, std.tasks.Tasks } {
+fn serve<M: cells.Protocol + std.Portable + std.Storable + std.Clone + bind.Pack>(p: cells.Pool<M>, l: Line) needs { cells.Past, std.tasks.Tasks } {
     loop {
         let w = l.wants.recv() catch { _ => return }
         let _ = l.dones.try_send(match w {

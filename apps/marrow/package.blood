@@ -4,5 +4,5 @@ Package {
     src: "."
     version: "0.1.0"
     entry: "marrowapp.main"
-    deps: [Dep { name: "poke", caps: [.Clock, .Fs, .Scheduler] }, Dep { name: "graft" }, Dep { name: "cells", allow_ffi: true }, Dep { name: "marrow", caps: [.Clock, .Random, .Scheduler], allow_ffi: true }]
+    deps: [Dep { name: "poke", caps: [.Clock, .Fs, .Scheduler] }, Dep { name: "graft" }, Dep { name: "cells", allow_ffi: true }, Dep { name: "marrow", caps: [.Clock, .Scheduler], allow_ffi: true }]
 }

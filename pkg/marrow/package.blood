@@ -2,7 +2,7 @@
 Package {
     name: "marrow"
     src: "."
-    caps: [.Clock, .Random, .Scheduler]
+    caps: [.Clock, .Scheduler]
     test_caps: [.Env]
     deps: [Dep { name: "cells", allow_ffi: true }]
 }

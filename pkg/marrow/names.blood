@@ -51,8 +51,8 @@ pub service Names {
     /// All that are known here, in order.
     fn list(s: Ledger) -> Vec<Named> {
         let all: Map<str, u64> = Map.new()
-        for (name, m) in s.desk.mine.entries() { if m.entry.id is .Some(_) { all.insert(name.clone(), s.desk.me) } }
-        for machine in s.desk.peers.keys() { if s.desk.peers.get_view(machine) is .Some(p) { for (name, e) in p.names.entries() { if e.id is .Some(_) && !all.contains(name) { all.insert(name.clone(), machine) } } } }
+        for name in s.desk.running().keys() { all.insert(name.clone(), s.desk.me) }
+        for (machine, p) in s.desk.peers.entries() { for (name, e) in p.names.entries() { if e.id is .Some(_) && !all.contains(name) { all.insert(name.clone(), machine) } } }
         let out = [Named { name: name.clone(), machine } for (name, machine) in all.entries()]
         out.sort_by { a, b => std.Ord.cmp(a.name, b.name) }
         out
@@ -68,7 +68,7 @@ pub service Names {
         }
         if release > s.release {
             s.release = release
-            ctx.run(Hands.job_taken(s.desk.life, [(name.clone(), m.entry.clone()) for (name, m) in s.desk.mine.entries()]), std.time.seconds(60), Names.then_reworded())
+            ctx.run(Hands.job_taken(s.desk.life, s.desk.running()), std.time.seconds(60), Names.then_reworded())
         }
         let out: Vec<Act> = []
         s.desk.tick(now, wall, ctx.machines(), mut out)
@@ -78,7 +78,7 @@ pub service Names {
         s.asking = false
         let .Got(h) = reply else { return }
         wake(mut s.desk, h.life, now, wall)
-        for (name, e) in h.names { s.desk.found(name, e); if e.id is .Some(id) { ctx.watch(one(id), Names.msg_ended(name.clone(), id)) } }
+        for (name, e) in h.names.entries() { s.desk.found(name, e); if e.id is .Some(id) { ctx.watch(one(id), Names.msg_ended(name.clone(), id)) } }
     }
     fn reworded(mut s: Ledger, reply: cells.Reply<Vec<(str, Vec<u8>)>>) { if reply is .Got(all) { for (name, seed) in all { s.desk.reworded(name, seed) } } }
     /// Another machine says what has changed there.
@@ -129,9 +129,9 @@ fn one(x: cells.AnyId) -> cells.Id<Ledger> { cells.id_at<Ledger>(cells.any_key(x
 fn act(mut s: Ledger, move todo: Vec<Act>, mut ctx: cells.Context<Ledger>) {
     for a in todo {
         match a {
-            .Send { to, beat } => ctx.ask(names(to), Names.msg_heard(beat.clone()), std.time.millis(1_500), Names.then_acked(to, s.desk.now))
+            .Send { to, beat } => ctx.ask(names(to), Names.msg_heard(beat), std.time.millis(1_500), Names.then_acked(to, s.desk.now))
             .Grow { to, name, wish } => { let w = wish.clone(); w.tags = []; ctx.ask(names(to), Names.msg_grow(name.clone(), w), std.time.seconds(8), Names.then_grown(name.clone())) }
-            .Sow { name, claim, seed } => { let kind = if s.desk.mine.lookup(name) is .Some(m) { m.entry.kind } else { 0 }; ctx.run(Hands.job_sow(name.clone(), claim, kind, s.desk.wall, seed.clone()), std.time.seconds(10), Names.then_sown(name.clone(), claim)) }
+            .Sow { name, claim, kind, seed } => ctx.run(Hands.job_sow(name.clone(), claim, kind, s.desk.wall, seed.clone()), std.time.seconds(10), Names.then_sown(name.clone(), claim))
             .Stop { name, id } => { ctx.stop(one(id)); ctx.run(Hands.job_forget(name.clone()), std.time.seconds(10), Names.then_forgot()) }
             .Forget { name } => ctx.run(Hands.job_forget(name.clone()), std.time.seconds(10), Names.then_forgot())
             .Tell { tag, kind, id } => match s.debts.remove(tag) {
